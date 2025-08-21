@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Кот-Ловец — один файл</title>
+  <style>
+    *{box-sizing:border-box}
+    html,body{margin:0;height:100%;background:#0b1620;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Ubuntu,'Helvetica Neue',Arial,'Noto Sans',sans-serif}
+    #root{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+    canvas{touch-action:none;background:#0b1620;border-radius:14px;box-shadow:0 10px 40px rgba(0,0,0,.6)}
+    #ui{position:fixed;inset:0;pointer-events:none}
+    .hud{position:absolute;top:10px;left:10px;display:flex;gap:12px;font-weight:700;text-shadow:0 2px 4px rgba(0,0,0,.6)}
+    .btns{position:absolute;top:10px;right:10px;display:flex;gap:8px}
+    button{pointer-events:auto;border:none;border-radius:10px;padding:10px 14px;background:rgba(255,255,255,.12);color:#fff;font-weight:700}
+    button:active{transform:translateY(1px)}
+    .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+      gap:12px;padding:20px;text-align:center;background:rgba(0,0,0,.55);backdrop-filter:blur(2px)}
+    .hidden{display:none}
+    .touch-hint{position:absolute;bottom:12px;left:0;right:0;text-align:center;opacity:.8;font-size:14px}
+  </style>
+</head>
+<body>
+  <div id="root"><canvas id="game"></canvas></div>
+  <div id="ui">
+    <div class="hud">
+      <span id="score">Очки: 0</span>
+      <span id="lives">Жизни: 3</span>
+      <span id="best">Рекорд: 0</span>
+    </div>
+    <div class="btns">
+      <button id="btn-mute" aria-label="Звук">🔇</button>
+      <button id="btn-pause" aria-label="Пауза">⏸</button>
+    </div>
+    <div id="start" class="overlay">
+      <h1>Кот‑Ловец</h1>
+      <p>Лови рыбок 🐟, избегай сапог 👢.<br/>Управление: тянуть кота пальцем или стрелки ← →.</p>
+      <button id="btn-start">Играть</button>
+      <div class="touch-hint">Совет: добавьте страницу на Домой, чтобы играть на весь экран.</div>
+    </div>
+    <div id="pause" class="overlay hidden">
+      <h2>Пауза</h2>
+      <button id="btn-resume">Продолжить</button>
+    </div>
+    <div id="over" class="overlay hidden">
+      <h2>Игра окончена</h2>
+      <p id="stats"></p>
+      <div>
+        <button id="btn-restart">Сыграть ещё</button>
+        <button id="btn-menu">В меню</button>
+      </div>
+    </div>
+  </div>
+<script>
+(function(){
+  'use strict';
+
+  const W = 720, H = 1280; // виртуальный размер (портрет)
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let scale = 1;
+
+  function resize(){
+    const ww = window.innerWidth, wh = window.innerHeight;
+    scale = Math.min(ww / W, wh / H);
+    canvas.width = Math.floor(W * scale);
+    canvas.height = Math.floor(H * scale);
+  }
+  window.addEventListener('resize', resize, {passive:true});
+  resize();
+
+  // --------- Аудио ---------
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ac = null, muted = true;
+  function initAudio(){ if (!ac){ try{ ac = new AC(); }catch(e){} } }
+  function tone(freq=440, dur=0.07, type='triangle', vol=0.06){
+    if (muted || !ac) return;
+    const o = ac.createOscillator();
+    const g = ac.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.value = vol;
+    o.connect(g); g.connect(ac.destination);
+    o.start();
+    setTimeout(()=>o.stop(), dur*1000);
+  }
+
+  // --------- Игровые сущности ---------
+  const player = { x: W/2, y: H-130, w: 120, h: 70, speed: 1200 };
+  let lives = 3, score = 0, best = +localStorage.getItem('catcatcher_best_onefile')||0;
+  let items = []; // {x,y,r,vy,type}
+  let spawnT = 0, speed = 220, last = 0, running=false, paused=false;
+  let dragging = false, dragOffsetX = 0;
+
+  // UI
+  const elScore = document.getElementById('score');
+  const elLives = document.getElementById('lives');
+  const elBest = document.getElementById('best');
+  const start = document.getElementById('start');
+  const pause = document.getElementById('pause');
+  const over = document.getElementById('over');
+  const stats = document.getElementById('stats');
+  elBest.textContent = 'Рекорд: '+best;
+
+  document.getElementById('btn-start').onclick = startGame;
+  document.getElementById('btn-resume').onclick = ()=>togglePause(false);
+  document.getElementById('btn-restart').onclick = startGame;
+  document.getElementById('btn-menu').onclick = ()=>{ start.classList.remove('hidden'); over.classList.add('hidden'); };
+  document.getElementById('btn-pause').onclick = ()=>togglePause();
+  document.getElementById('btn-mute').onclick = ()=>{
+    muted = !muted; if (!muted) initAudio();
+    document.getElementById('btn-mute').textContent = muted ? '🔇' : '🔊';
+  };
+
+  document.addEventListener('visibilitychange', ()=>{ if (document.hidden && running) togglePause(true); });
+
+  // Клавиатура
+  let left=false,right=false;
+  addEventListener('keydown', e=>{
+    if (e.key==='ArrowLeft' || e.key==='a') left=true;
+    if (e.key==='ArrowRight'|| e.key==='d') right=true;
+    if (e.key==='Escape') togglePause();
+  });
+  addEventListener('keyup', e=>{
+    if (e.key==='ArrowLeft' || e.key==='a') left=false;
+    if (e.key==='ArrowRight'|| e.key==='d') right=false;
+  });
+
+  // Сенсорные события (таскать кота)
+  canvas.addEventListener('pointerdown', (e)=>{
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / scale;
+    const y = (e.clientY - rect.top) / scale;
+    if (Math.abs(x - player.x) <= player.w/2+30 && Math.abs(y - player.y) <= player.h/2+40){
+      dragging = true;
+      dragOffsetX = player.x - x;
+      initAudio(); // активируем звук после жеста
+    }
+  }, {passive:true});
+  addEventListener('pointermove', (e)=>{
+    if (!dragging) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / scale;
+    player.x = Math.max(player.w/2+10, Math.min(W - player.w/2 - 10, x + dragOffsetX));
+  }, {passive:true});
+  addEventListener('pointerup', ()=> dragging=false, {passive:true});
+  addEventListener('pointercancel', ()=> dragging=false, {passive:true});
+
+  function startGame(){
+    items.length = 0;
+    lives = 3; score = 0; speed = 220; spawnT = 0;
+    running = true; paused = false;
+    start.classList.add('hidden'); pause.classList.add('hidden'); over.classList.add('hidden');
+    last = performance.now();
+    requestAnimationFrame(loop);
+  }
+  function togglePause(force){
+    if (!running) return;
+    paused = typeof force==='boolean' ? force : !paused;
+    pause.classList.toggle('hidden', !paused);
+    if (!paused){ last = performance.now(); requestAnimationFrame(loop); }
+  }
+  function gameOver(){
+    running = false;
+    if (score > best){ best = score; localStorage.setItem('catcatcher_best_onefile', best); }
+    stats.textContent = `Очки: ${score} · Рекорд: ${best}`;
+    over.classList.remove('hidden');
+  }
+
+  function spawn(){
+    const type = Math.random() < 0.8 ? 'fish' : 'boot';
+    const r = type==='fish' ? rnd(22, 36) : rnd(26, 42);
+    items.push({ x:rnd(r, W-r), y:-r, r, vy: speed*rnd(0.9,1.25), type });
+  }
+
+  function loop(t){
+    if (!running || paused) return;
+    const dt = Math.min(0.033, (t - last)/1000); last = t;
+    speed += 12 * dt;
+    spawnT -= dt;
+    const interval = Math.max(0.24, 0.9 - score/900);
+    if (spawnT<=0){ spawn(); spawnT = interval; }
+
+    // управление
+    let dir = (right?1:0) - (left?1:0);
+    player.x += dir * player.speed * dt;
+    player.x = clamp(player.x, player.w/2+10, W - player.w/2 - 10);
+
+    // обновляем предметы
+    for (let i=items.length-1;i>=0;i--){
+      const it = items[i];
+      it.y += it.vy*dt;
+      // столкновение
+      if (Math.abs(it.x - player.x) < (player.w*0.45 + it.r) && Math.abs(it.y - player.y) < (player.h*0.5 + it.r)){
+        if (it.type==='fish'){ score += 10; tone(660,0.06); }
+        else { lives -= 1; tone(220,0.1,'sawtooth'); }
+        items.splice(i,1); continue;
+      }
+      if (it.y - it.r > H){
+        if (it.type==='fish'){ lives -= 1; tone(150,0.06); }
+        items.splice(i,1);
+      }
+    }
+    elScore.textContent = 'Очки: ' + score;
+    elLives.textContent = 'Жизни: ' + lives;
+
+    render();
+    if (lives<=0){ gameOver(); return; }
+    requestAnimationFrame(loop);
+  }
+
+  // --------- Рендер ---------
+  function render(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.save(); ctx.scale(scale, scale);
+
+    drawBackground();
+    drawGround();
+    drawCat(player.x, player.y, player.w, player.h);
+    for (const it of items){
+      if (it.type==='fish') drawFish(it.x, it.y, it.r);
+      else drawBoot(it.x, it.y, it.r);
+    }
+
+    ctx.restore();
+  }
+
+  function drawBackground(){
+    // небо
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0,'#79c1ff'); g.addColorStop(1,'#b9e6ff');
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+    // облака
+    for (let i=0;i<5;i++){
+      const cx = (i*180 + (performance.now()/40)%180) % (W+200) - 100;
+      const cy = 120 + i*80;
+      drawCloud(cx, cy, 50 + (i%2)*20);
+    }
+  }
+  function drawCloud(x,y,s){
+    ctx.fillStyle = 'rgba(255,255,255,.9)';
+    ctx.beginPath();
+    ctx.arc(x, y, s, 0, Math.PI*2);
+    ctx.arc(x+s*0.8, y+10, s*0.8, 0, Math.PI*2);
+    ctx.arc(x-s*0.9, y+12, s*0.9, 0, Math.PI*2);
+    ctx.arc(x+s*0.1, y-10, s*0.7, 0, Math.PI*2);
+    ctx.fill();
+  }
+  function drawGround(){
+    ctx.fillStyle = '#6bd16b';
+    ctx.fillRect(0, H-90, W, 90);
+    // тень/полоса
+    ctx.fillStyle = '#55b955';
+    ctx.fillRect(0, H-90, W, 16);
+  }
+
+  function drawCat(x,y,w,h){
+    // тело (капсула)
+    roundedRect(x-w/2, y-h/2, w, h, h/2, '#f6b73c');
+    // ушки
+    ctx.fillStyle = '#f4c766';
+    ctx.beginPath();
+    ctx.moveTo(x-w*0.28, y-h/2);
+    ctx.lineTo(x-w*0.05, y-h/2-24);
+    ctx.lineTo(x+w*0.05, y-h/2);
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(x+w*0.28, y-h/2);
+    ctx.lineTo(x+w*0.05, y-h/2-24);
+    ctx.lineTo(x-w*0.05, y-h/2);
+    ctx.closePath(); ctx.fill();
+    // глаза
+    ctx.fillStyle = '#1d2a3a';
+    ctx.beginPath(); ctx.arc(x-18, y-6, 6, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x+18, y-6, 6, 0, Math.PI*2); ctx.fill();
+    // рот
+    ctx.fillRect(x-12, y+8, 24, 4);
+    // хвост
+    ctx.strokeStyle = '#f6b73c'; ctx.lineWidth = 12;
+    ctx.beginPath(); ctx.moveTo(x+w*0.5, y+2); ctx.quadraticCurveTo(x+w*0.8, y-10, x+w*0.65, y-32); ctx.stroke();
+  }
+
+  function roundedRect(x,y,w,h,r,fill){
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.18)'; ctx.stroke();
+  }
+
+  function drawFish(x,y,r){
+    ctx.save(); ctx.translate(x,y);
+    ctx.fillStyle = '#53d1e6';
+    ctx.beginPath(); ctx.ellipse(0,0, r*1.2, r*0.7, 0, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(-r*1.2,0); ctx.lineTo(-r*1.9,-r*0.6); ctx.lineTo(-r*1.9,r*0.6); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#0b1620'; ctx.beginPath(); ctx.arc(r*0.6, -r*0.1, r*0.14, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBoot(x,y,r){
+    ctx.save(); ctx.translate(x,y);
+    ctx.fillStyle = '#404b57';
+    ctx.beginPath();
+    ctx.moveTo(-r, r*0.35);
+    ctx.lineTo(r*0.5, r*0.35);
+    ctx.lineTo(r*0.5, -r*0.8);
+    ctx.lineTo(-r*0.15, -r*0.8);
+    ctx.lineTo(-r*0.15, -r*0.25);
+    ctx.lineTo(-r, -r*0.25);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+
+  // helpers
+  function rnd(a,b){ return Math.random()*(b-a)+a; }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+
+  // стартовый экран открыт по умолчанию
+  // ничего не делаем, пока пользователь не нажмёт "Играть"
+})();</script>
+</body>
+</html>
